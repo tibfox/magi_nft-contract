@@ -44,7 +44,7 @@ With collection metadata and permanent burn tracking:
 - **Operator Approval**: Approve operators to manage all your tokens (ERC-1155)
 - **Per-Token Approval**: Approve specific token amounts per spender (ERC-6909)
 - **Token Properties**: Attach arbitrary JSON metadata to tokens at mint time
-- **Properties Templates**: Share properties across tokens with template inheritance (saves ~84% RC)
+- **Properties Templates**: Share properties across tokens with template inheritance (saves ~38% RC)
 - **Custom URIs**: Set individual URIs per token or use baseUri fallback
 - **Mintable**: Owner can mint single or batch tokens
 - **Burnable**: Owner can burn single or batch tokens
@@ -249,7 +249,7 @@ Returns `{"properties": ...}` with the stored JSON, or `{"properties": null}` if
 
 ### Properties Templates
 
-Instead of writing properties to every token individually, you can designate one token as a **template** and have other tokens inherit its properties. This saves ~84% RC when minting large batches of tokens with identical properties that might change later on (like statistics for game items for example). If the properties never change we highly recommend you to use editions instead.
+Instead of writing properties to every token individually, you can designate one token as a **template** and have other tokens inherit its properties. This saves ~38% RC when minting large batches of tokens with identical properties that might change later on (like statistics for game items for example) — 227 RC per token against 366, measured over 20,000 tokens. If the properties never change we highly recommend you to use editions instead.
 
 #### How It Works
 
@@ -342,7 +342,7 @@ This mints `card-1-rare` through `card-100-rare`, each unique (maxSupply=1), all
 }
 ```
 
-Here `card-1-rare` stores the properties and serves as the template. `card-2-rare` through `card-100-rare` inherit from it. This saves ~5% RC compared to storing properties on every token.
+Here `card-1-rare` stores the properties and serves as the template. `card-2-rare` through `card-100-rare` inherit from it. Over 100 tokens that is 233 RC per token against 323 for per-token properties — **28% cheaper** (`TestTemplateBenchmark`).
 
 ### Rules
 
@@ -364,7 +364,9 @@ Here `card-1-rare` stores the properties and serves as the template. `card-2-rar
 | `mintSeries` | Nothing — IDs are computed on-chain |
 | `mintSeries` + template | Nothing — IDs computed on-chain, properties stored once |
 
-For a 50-token run with template properties: `mintSeries` costs 12,056 RC vs `mintBatch` at 14,709 RC — **18% cheaper**. `mintSeries` skips redundant state reads on first mint (balance, totalSupply, totalMinted are known to be 0). Without template, `mintSeries` costs 12,057 RC. Both approaches avoid payload size limits, but `mintSeries` scales to any count in a single call.
+For a 50-token run with template properties: `mintSeries` costs 8,474 RC vs `mintBatch` at 11,128 RC — **24% cheaper**. `mintSeries` skips redundant state reads on first mint (balance, totalSupply, totalMinted are known to be 0). Both approaches avoid payload size limits, but `mintSeries` scales to any count in a single call.
+
+The two `mintSeries` rows in the benchmark below are not a template/no-template comparison: they use different `idPrefix` lengths (`series50-` vs `tpl-`), and the ID is stored per token, so the shorter prefix is what makes the template row the cheaper of the two. For the cost of the template itself, see `TestTemplateBenchmark`, which holds the ID scheme fixed.
 
 ## Functions
 
@@ -524,13 +526,13 @@ After the transfer, the allowance is 0 — the marketplace cannot transfer any m
 
 ### RC Cost
 
-Per-token approval costs ~178 RC per call. Transfers via allowance cost ~408 RC (vs ~281 RC for owner transfers) due to the extra allowance read + write.
+Per-token approval costs ~160 RC per call. Transfers via allowance cost ~452 RC (vs ~283 RC for owner transfers) due to the extra allowance read + write.
 
 | Authorization | `approve` | `safeTransferFrom` | Total |
 |---------------|---:|---:|---:|
-| Owner (direct) | — | 281 | 281 |
-| Operator (blanket) | 162 (one-time) | 281 | 281+ |
-| Allowance (per-token) | 178 | 408 | 586 |
+| Owner (direct) | — | 283 | 283 |
+| Operator (blanket) | 142 (one-time) | 283 | 283+ |
+| Allowance (per-token) | 160 | 452 | 612 |
 
 The per-token approach is more expensive per transfer but more secure — the spender can only touch exactly what was approved.
 
@@ -614,14 +616,39 @@ before calling a newer one.
 ## Build
 
 ```bash
-tinygo build -gc=custom -scheduler=none -panic=trap -no-debug -target=wasm-unknown -o test/artifacts/main.wasm ./contract
+GOTOOLCHAIN=go1.25.10 tinygo build -gc=custom -scheduler=none -panic=trap -no-debug -target=wasm-unknown -o test/artifacts/main.wasm ./contract
 ```
+
+TinyGo 0.39 refuses a Go toolchain of 1.26 or newer, so the build needs one
+between that and the 1.25.7 the node dependency asks for.
+
+The `go` directive stays at **1.25.0** on purpose, so every contract is built
+with exactly go1.25.0 and the deployed bytecode can be reproduced from the commit
+alone. The directive does not reach the bytecode either way — building with it
+raised to 1.25.7 produces a byte-identical module — so there is no reason to
+raise it.
 
 ## Test
 
 ```bash
-go test ./test/...
+GOTOOLCHAIN=go1.25.10 go test ./test/...
 ```
+
+The suite needs `test/artifacts/main.wasm`, which is not committed — build it
+first. On a host whose default Go is 1.27 the WasmEdge cgo binding dies with
+`invalid pointer found on stack` before any test runs, which is why the toolchain
+is pinned here too.
+
+`go test` will refuse to start with `updates to go.mod needed`, because the node
+dependency requires a `go` directive of 1.25.7 and this repo declares 1.25.0.
+Raise it locally and **do not commit that change**:
+
+```bash
+go mod edit -go=1.25.7 && GOTOOLCHAIN=go1.25.10 go test ./test/... ; go mod edit -go=1.25.0
+```
+
+This is not new to the pin bump — `go mod tidy -diff` on the previous pin asked
+for the same one-line change, and nothing else.
 
 ## Project Structure
 
@@ -661,32 +688,58 @@ magi_nft/
 
 ## RC Consumption
 
+Measured on the node this repo pins (see the `replace vsc-node` line in `go.mod`),
+charging what mainnet charges today: from consensus **0.15.0** a new stored byte
+costs **1 RC instead of 19**, and a call that runs out of budget is charged at most
+what it was given to spend.
+
+Every figure in this section and the next comes from one clean run of
+`go test ./test/...` on that pin, so the rows are comparable with each other. The
+numbers they replace were not: the minting rows were last measured against the
+November node pin, while the transfer and burn rows still dated from the March
+2026 pin, and nothing had been re-measured since the write price was cut. Most
+figures therefore fall — `setProperties` by 5× — while transfers and unique-NFT
+burns rise, because their old values were the stale ones.
+
 | Function               | Avg RC   |
 |------------------------|----------|
 | Queries                | 100      |
-| unpause                | 100      |
-| pause                  | 106      |
-| setApprovalForAll      | 162      |
-| approve                | 178      |
-| changeOwner            | 183      |
-| burn (unique)          | 202      |
+| pause / unpause        | 100      |
+| setProperties          | 124      |
+| setApprovalForAll      | 142–171  |
+| changeOwner            | 147      |
+| setURI                 | 154      |
+| approve                | 160      |
+| burn (unique)          | 223      |
+| init                   | 254      |
 | setBaseURI             | 272      |
-| safeTransferFrom (owner) | 281–348 |
-| safeTransferFrom (allowance) | 408 |
-| mint (no properties)   | 418      |
-| mint (with properties) | 427–1488 |
-| setProperties          | 608      |
-| setURI                 | 838      |
-| init                   | 1,298    |
-| mintSeries             | ~241 per token |
-| mintSeries (template)  | ~241 per token |
-| mintBatch              | ~285 per token (with template) |
-| safeBatchTransferFrom  | ~139 per token |
-| burnBatch              | ~87 per token  |
+| safeTransferFrom (owner or operator) | 283–313 |
+| mint (no properties)   | 365      |
+| safeTransferFrom (allowance) | 452 |
+| mint (with properties) | 502–581  |
+| mintSeries             | ~187 per token |
+| mintSeries (template)  | ~169 per token |
+| mintBatch              | ~223 per token (with template) |
+| safeBatchTransferFrom  | ~142 per token |
+| burnBatch              | ~108 per token |
 
-Multiply by batch size as usual: a full 256-entry `mintBatch` measures 68,833 RC
-(6.88B gas), so batch callers need an hbd balance — RC is the hbd balance plus the
+Multiply by batch size as usual: a full 256-entry `mintBatch` measures 55,010 RC
+(5.50B gas), so batch callers need an hbd balance — RC is the hbd balance plus the
 10,000 free allowance, and the gas budget is `min(availableRC, RcLimit)`.
+
+**One big call takes the whole slot.** From consensus 0.20.0 the user contract
+calls in one slot share 15,000 RC, counted on each call's real RC, storage
+included. The first call of a slot always runs, so a 256-entry `mintBatch` still
+lands — but every later user contract call in that block is refused with
+`slot_call_budget_used` and charged the 100 RC minimum. Batches of ~50 (about
+11,000 RC) stay inside one slot's budget; if your mint has to share blocks with
+other traffic, size it well under 15,000 RC and spread it over several slots.
+
+What the price cut reaches is **properties**: `setProperties` (608 → 124),
+`setURI` (838 → 154) and `init` (1,298 → 254) fell furthest, because their values
+are new stored bytes. Counters that are rewritten rather than grown — balances,
+`totalSupply`, `totalMinted` — were already charged the read price, so under the
+cut alone a burn costs exactly what it did before and a transfer 6% less.
 
 ## Benchmark: Real-World Scenario
 
@@ -696,41 +749,57 @@ RC consumption for realistic NFT use-cases (see `test/benchmark_test.go`). All v
 
 | Function | Scenario | RC |
 |----------|----------|---:|
-| `init` | Init contract | 1,298 |
-| `mint` | 10 unique NFTs — total | 4,180 |
-| `mint` | 10 unique NFTs — avg per call | 418 |
-| `mint` | 10,000 editions of 1 NFT with properties | 1,755 |
-| `mintSeries` | 10 unique NFTs | 2,371 |
-| `mintSeries` | 50 unique NFTs | 12,057 |
-| `mintSeries` | 50 unique NFTs with template properties | 12,056 |
-| `mintBatch` | 50 unique NFTs with template — batch 1 (with properties) | 14,709 |
-| `mintBatch` | 50 unique NFTs with template — batch 2 (no properties) | 13,823 |
-| `mintBatch` | 100 unique NFTs (2×50) — total | 28,532 |
-| `mintBatch` | 100 unique NFTs (2×50) — avg per batch | 14,266 |
+| `init` | Init contract | 254 |
+| `mint` | 10 unique NFTs — total | 3,650 |
+| `mint` | 10 unique NFTs — avg per call | 365 |
+| `mint` | 10,000 editions of 1 NFT with properties | 550 |
+| `mintSeries` | 10 unique NFTs | 1,832 |
+| `mintSeries` | 50 unique NFTs | 9,358 |
+| `mintSeries` | 50 unique NFTs with template properties | 8,474 |
+| `mintBatch` | 50 unique NFTs with template — batch 1 (with properties) | 11,128 |
+| `mintBatch` | 50 unique NFTs with template — batch 2 (no properties) | 11,134 |
+| `mintBatch` | 100 unique NFTs (2×50) — total | 22,262 |
+| `mintBatch` | 100 unique NFTs (2×50) — avg per batch | 11,131 |
+| `mintBatch` | 256 unique NFTs — one maximum batch | 55,010 |
 
 ### Transfers
 
 | Function | Scenario | RC |
 |----------|----------|---:|
-| `safeTransferFrom` | 10 unique NFTs (owner) — total | 2,816 |
-| `safeTransferFrom` | 10 unique NFTs (owner) — avg per call | 281 |
-| `setApprovalForAll` | Approve operator (one-time) | 162 |
-| `safeTransferFrom` | 10 unique NFTs (operator) — avg per call | 281 |
-| `approve` | 10 unique NFTs — total | 1,780 |
-| `approve` | 10 unique NFTs — avg per call | 178 |
-| `safeTransferFrom` | 10 unique NFTs (allowance) — total | 4,080 |
-| `safeTransferFrom` | 10 unique NFTs (allowance) — avg per call | 408 |
-| `safeBatchTransferFrom` | 50 unique NFTs | 6,962 |
-| `safeTransferFrom` | 1,000 editions | 348 |
-| `safeTransferFrom` | 500 editions | 335 |
+| `safeTransferFrom` | 10 unique NFTs (owner) — total | 2,837 |
+| `safeTransferFrom` | 10 unique NFTs (owner) — avg per call | 283 |
+| `setApprovalForAll` | Approve operator (one-time) | 142 |
+| `safeTransferFrom` | 1 unique NFT (operator) | 272–289 |
+| `approve` | 10 unique NFTs — total | 1,600 |
+| `approve` | 10 unique NFTs — avg per call | 160 |
+| `safeTransferFrom` | 10 unique NFTs (allowance) — total | 4,520 |
+| `safeTransferFrom` | 10 unique NFTs (allowance) — avg per call | 452 |
+| `safeBatchTransferFrom` | 50 unique NFTs | 7,112 |
+| `safeTransferFrom` | 1,000 editions | 313 |
+| `safeTransferFrom` | 500 editions | 299 |
 
 ### Burns
 
 | Function | Scenario | RC |
 |----------|----------|---:|
-| `burn` | 5 unique NFTs — total | 1,010 |
-| `burn` | 5 unique NFTs — avg per call | 202 |
+| `burn` | 5 unique NFTs — total | 1,115 |
+| `burn` | 5 unique NFTs — avg per call | 223 |
 | `burn` | 100 editions | 240 |
 | `burn` | 1,000 editions | 241 |
-| `burnBatch` | 20 unique NFTs — total | 1,748 |
-| `burnBatch` | 20 unique NFTs — avg per burn | 87 |
+| `burnBatch` | 20 unique NFTs — total | 2,168 |
+| `burnBatch` | 20 unique NFTs — avg per burn | 108 |
+
+### Properties: per-token vs template
+
+`TestTemplateBenchmark` mints 100 unique NFTs three ways, with the ID scheme held
+fixed:
+
+| Properties | Total RC | Per token |
+|------------|---------:|----------:|
+| Per token | 32,288 | 323 |
+| Template | 23,270 | 233 |
+| None | 22,014 | 220 |
+
+Over 20,000 tokens (`InactiveTestUniqueTemplateBenchmark`, 20 collections of 1,000)
+the template holds at 227 RC per token against 366 — a **38% reduction**. That test
+is left disabled because it takes ~25 s; rename it to `Test…` to run it.

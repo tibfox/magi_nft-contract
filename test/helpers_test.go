@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"vsc-node/lib/test_utils"
+	"vsc-node/modules/common/params"
 	contract_session "vsc-node/modules/contract/session"
 	"vsc-node/modules/db/vsc/contracts"
 	ledgerDb "vsc-node/modules/db/vsc/ledger"
@@ -59,6 +60,12 @@ var testAccounts = []string{
 func SetupContractTest() *test_utils.ContractTest {
 	CleanBadgerDB()
 	ct := test_utils.NewContractTest()
+	// Charge what the live chain charges. Mainnet is past consensus 0.15.0, so a
+	// new stored byte costs 1 RC, not 19, and a call that runs out is charged at
+	// most what it was given to spend. The harness defaults to the pre-0.15.0
+	// price, which would measure RC the chain no longer asks for.
+	ct.IoWriteRcCost = params.WRITE_IO_GAS_RC_COST_V0_15
+	ct.RcChargeCapped = true
 	for _, account := range testAccounts {
 		ct.Deposit(account, rcFundingHbd, ledgerDb.AssetHbd)
 	}
